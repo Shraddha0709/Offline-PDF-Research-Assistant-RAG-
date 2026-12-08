@@ -1,0 +1,15 @@
+﻿venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+chroma_db/
+*.sqlite3
+*.bin
+*.gguf
+*.zip
+.vscode/
+*.db
+data/pdfs/
+all_code.txt
+structure.txt
