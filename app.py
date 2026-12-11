@@ -3,7 +3,9 @@ import json
 import math
 import os
 import re
+import traceback
 import uuid
+
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -11,8 +13,8 @@ import streamlit.components.v1 as components
 import vector_store as vs
 from avatar import ensure_avatar
 from database import (
-    cleanup_orphan_files, delete_chat, get_file, get_setting, init_database,
-    load_chats, save_chat, save_file, set_setting,
+    check_login, cleanup_orphan_files, delete_chat, get_file, get_output, get_setting,
+    init_database, load_chats, register_user, save_chat, save_file, set_output, set_setting,
 )
 from embeddings import EMBED_MODEL, get_embeddings
 from file_router import detect_files
@@ -119,11 +121,56 @@ div[class*="st-key-file_row_"]:hover div[class*="st-key-file_action_"] { opacity
 )
 
 # =========================================================
+# LOGIN
+# =========================================================
+
+if "user" not in ss:
+    ss.user = None
+
+
+def logout():
+    for k in ("user", "chats", "current_id", "pending", "generating",
+              "partial", "partial_sources", "indexed"):
+        ss.pop(k, None)
+
+
+def show_login():
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        st.image(AVATAR, width=90)
+        st.markdown("## Welcome to Sumago AI")
+        tab_in, tab_up = st.tabs(["Sign in", "Create account"])
+        with tab_in:
+            u = st.text_input("Username", key="li_user")
+            p = st.text_input("Password", type="password", key="li_pass")
+            if st.button("Sign in", key="li_btn", **STRETCH):
+                if check_login(u, p):
+                    ss.user = u.strip().lower()
+                    st.rerun()
+                else:
+                    st.error("Wrong username or password.")
+        with tab_up:
+            u2 = st.text_input("Choose a username", key="su_user")
+            p2 = st.text_input("Choose a password", type="password", key="su_pass")
+            if st.button("Create account", key="su_btn", **STRETCH):
+                ok, err = register_user(u2, p2)
+                if ok:
+                    ss.user = u2.strip().lower()
+                    st.rerun()
+                else:
+                    st.error(err)
+
+
+if not ss.user:
+    show_login()
+    st.stop()
+
+# =========================================================
 # SESSION STATE
 # =========================================================
 
 if "chats" not in ss:
-    ss.chats = load_chats()               # newest first
+    ss.chats = load_chats(ss.user)        # newest first               # newest first
     ss.current_id = None
     ss.pending = None                     # a job waiting to run (question / summary / quiz ...)
     ss.generating = False                 # True while an answer is streaming
@@ -598,6 +645,28 @@ def _prepare_ask(chat, question, history):
     context = "\n\n".join(parts)
     return context, sources, ""
 
+def cached_stream(key, make_stream):
+    hit = get_output(key) if key else None
+    if hit:
+        yield hit
+        return
+    parts = []
+    for piece in make_stream():
+        parts.append(piece)
+        yield piece
+    if key:
+        set_output(key, "".join(parts).strip())
+        
+
+def friendly_error(e):
+    msg = str(e).lower()
+    if "connect" in msg or "refused" in msg or "11434" in msg:
+        return "I can't reach Ollama. Please start the Ollama app and try again."
+    if "not found" in msg and "model" in msg:
+        return f"This model is not installed. Run: ollama pull {ss.model}"
+    if "memory" in msg:
+        return "Not enough memory for this model. Choose a smaller model in Settings."
+    return "Something went wrong while answering. Please try again."
 
 def run_job(chat, job):
     ss.pending = None
@@ -606,6 +675,9 @@ def run_job(chat, job):
     history = chat["messages"][:-1]            # everything before the question being answered
     temperature = job.get("temperature", 0.0)
     kind = job["kind"]
+    cache_key = None
+    if kind != "ask" and "temperature" not in job:
+        cache_key = f"{job.get('hash')}|{kind}|{ss.model}|{hashlib.md5((ss.custom or '').encode()).hexdigest()[:8]}"
 
     with st.chat_message("assistant", avatar=AVATAR):
         stop_slot = st.empty()
@@ -632,12 +704,15 @@ def run_job(chat, job):
                         if not chunks:
                             context, fallback, stream = None, "I could not find any text in that file.", None
                         elif kind == "summary":
-                            stream = stream_summary(name, chunks, ss.model, ss.custom, temperature,
-                                                    on_progress=lambda m: out.caption(m))
+                            stream = cached_stream(cache_key, lambda: stream_summary(
+                                name, chunks, ss.model, ss.custom, temperature,
+                                on_progress=lambda m: out.caption(m)))
                         elif kind == "quiz":
-                            stream = stream_quiz(name, chunks, ss.model, 5, ss.custom, temperature or 0.3)
+                            stream = cached_stream(cache_key, lambda: stream_quiz(
+                                name, chunks, ss.model, 5, ss.custom, temperature or 0.3))
                         else:
-                            stream = stream_flashcards(name, chunks, ss.model, 8, ss.custom, temperature or 0.3)
+                            stream = cached_stream(cache_key, lambda: stream_flashcards(
+                                name, chunks, ss.model, 8, ss.custom, temperature or 0.3))
 
             if stream is None:
                 text = fallback
@@ -649,10 +724,10 @@ def run_job(chat, job):
                     out.markdown(text + "▌")
                 text = text.strip()
                 out.markdown(text)
-        except Exception as e:                  # Ollama off, model missing, ...
-            text = (text + "\n\n" if text else "") + f"⚠️ Sorry, something went wrong: {e}"
+        except Exception as e:
+            traceback.print_exc()
+            text = (text + "\n\n" if text else "") + f"⚠️ {friendly_error(e)}"
             out.markdown(text)
-        stop_slot.empty()
 
     # keep only the sources the answer actually cites
     if kind == "ask" and sources:
@@ -787,7 +862,13 @@ else:
 
     # ----- messages -----
     msgs = chat["messages"]
+    MAX_SHOWN = 50
+    hidden = max(0, len(msgs) - MAX_SHOWN)
+    if hidden:
+        st.caption(f"Showing the last {MAX_SHOWN} messages. {hidden} older messages are hidden.")
     for i, m in enumerate(msgs):
+        if i < hidden:
+            continue
         role = m["role"]
         with st.chat_message(role, avatar=AVATAR if role == "assistant" else None):
             for f in m.get("files", []):

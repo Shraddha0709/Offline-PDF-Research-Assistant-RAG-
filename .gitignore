@@ -1,6 +1,10 @@
 ﻿venv/
 __pycache__/
 *.pyc
+*.db
+*.db-wal
+*.db-shm
+*.zip
+all_code.txt
+run_log.txt
 .env
-.vscode/
-.pytest_cache/

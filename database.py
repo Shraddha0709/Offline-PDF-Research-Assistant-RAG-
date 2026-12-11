@@ -9,15 +9,20 @@ Old databases (where each chat carried its own base64 copy of every file) are
 migrated automatically the first time the app starts.
 """
 import base64
+import hashlib
+import hmac
 import json
+import os
 import sqlite3
 
 DB_NAME = "chat_history.db"
 
 
 def _connect():
-    conn = sqlite3.connect(DB_NAME)
+    conn = sqlite3.connect(DB_NAME, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
@@ -52,9 +57,20 @@ def init_database():
             value TEXT
         )
     """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY,
+            salt TEXT,
+            pw_hash TEXT
+        )
+    """)
+    try:
+        cur.execute("ALTER TABLE chats ADD COLUMN owner TEXT")
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
     _migrate_old_documents(conn)
-    conn.close()
 
 
 def _migrate_old_documents(conn):
@@ -115,30 +131,30 @@ def get_file(file_hash):
 # CHATS
 # =====================================================
 
-def save_chat(chat_id, title, messages, documents):
+def save_chat(chat_id, title, messages, documents, owner=None):
     """documents: {hash: {"name": ...}}"""
     docs_list = [{"hash": h, "name": d["name"]} for h, d in documents.items()]
     conn = _connect()
     conn.execute("""
-        INSERT INTO chats (chat_id, title, messages, documents, updated_at)
-        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        INSERT INTO chats (chat_id, title, messages, documents, owner, updated_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(chat_id) DO UPDATE SET
             title = excluded.title,
             messages = excluded.messages,
             documents = excluded.documents,
             updated_at = CURRENT_TIMESTAMP
-    """, (chat_id, title, json.dumps(messages), json.dumps(docs_list)))
+    """, (chat_id, title, json.dumps(messages), json.dumps(docs_list), owner))
     conn.commit()
     conn.close()
 
 
-def load_chats():
-    """Newest chat first."""
+def load_chats(owner):
+    """Newest chat first (only this user's chats)."""
     conn = _connect()
     rows = conn.execute("""
         SELECT chat_id, title, messages, documents
-        FROM chats ORDER BY updated_at DESC, rowid DESC
-    """).fetchall()
+        FROM chats WHERE owner = ? ORDER BY updated_at DESC, rowid DESC
+    """, (owner,)).fetchall()
     conn.close()
 
     chats = []
@@ -184,6 +200,7 @@ def cleanup_orphan_files():
     orphans = sorted(stored - used)
     for h in orphans:
         conn.execute("DELETE FROM files WHERE file_hash = ?", (h,))
+        conn.execute("DELETE FROM outputs WHERE cache_key LIKE ?", (h + "|%",))
     if orphans:
         conn.commit()
     conn.close()
@@ -206,3 +223,52 @@ def set_setting(key, value):
     conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
     conn.commit()
     conn.close()
+
+def get_output(key):
+    conn = _connect()
+    row = conn.execute("SELECT content FROM outputs WHERE cache_key = ?", (key,)).fetchone()
+    conn.close()
+    return row["content"] if row else None
+
+def set_output(key, content):
+    conn = _connect()
+    conn.execute("INSERT OR REPLACE INTO outputs (cache_key, content) VALUES (?, ?)", (key, content))
+    conn.commit()
+    conn.close()
+
+def get_output(key):
+    conn = _connect()
+    row = conn.execute("SELECT content FROM outputs WHERE cache_key = ?", (key,)).fetchone()
+    conn.close()
+    return row["content"] if row else None
+
+
+def _hash_pw(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+
+
+def register_user(username, password):
+    username = username.strip().lower()
+    if len(username) < 3 or len(password) < 6:
+        return False, "Username needs 3+ characters and password 6+ characters."
+    conn = _connect()
+    if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+        conn.close()
+        return False, "That username is already taken."
+    first_user = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    salt = os.urandom(16).hex()
+    conn.execute("INSERT INTO users (username, salt, pw_hash) VALUES (?, ?, ?)",
+                 (username, salt, _hash_pw(password, salt)))
+    if first_user:
+        conn.execute("UPDATE chats SET owner = ? WHERE owner IS NULL", (username,))
+    conn.commit()
+    conn.close()
+    return True, ""
+
+
+def check_login(username, password):
+    username = username.strip().lower()
+    conn = _connect()
+    row = conn.execute("SELECT salt, pw_hash FROM users WHERE username = ?", (username,)).fetchone()
+    conn.close()
+    return bool(row) and hmac.compare_digest(row["pw_hash"], _hash_pw(password, row["salt"]))
